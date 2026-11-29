@@ -11,7 +11,7 @@ import pandas as pd
 
 from .core import SimConfig
 from .contracts import get_spec, get_rule
-from .data import read_file, normalize, build_ticks
+from .data import read_file, normalize, build_ticks, read_trade_file, normalize_trades
 from .engine import Engine
 
 
@@ -24,7 +24,7 @@ def _load_strategy_cls(ref):
 
 def _run_file(job):
     (path, strat_ref, params, cfg_dict, colmap, instruments,
-     spec_over, rule_over, out_dir) = job
+     spec_over, rule_over, out_dir, trade_events) = job
     cfg = SimConfig(**cfg_dict)
     cls = _load_strategy_cls(strat_ref)
     df = normalize(read_file(path), colmap)
@@ -37,7 +37,8 @@ def _run_file(job):
         ticks = build_ticks(g.reset_index(drop=True), inst)
         if len(ticks) < 10:
             continue
-        eng = Engine(cls(dict(params or {})), ticks, get_spec(inst, spec_over), get_rule(inst, rule_over), cfg, day)
+        eng = Engine(cls(dict(params or {})), ticks, get_spec(inst, spec_over), get_rule(inst, rule_over),
+                     cfg, day, trade_events=trade_events)
         s = eng.run()
         s["rows_dropped_in_file"] = dropped      # 该文件清洗时丢弃的无效/集合竞价行数
         summaries.append(s)
@@ -52,7 +53,7 @@ def _run_file(job):
 
 def run_backtest(strategy, data, params=None, cfg: SimConfig | None = None, colmap=None,
                  instruments=None, n_workers: int | None = None, out_dir: str | None = None,
-                 spec_overrides=None, rule_overrides=None) -> pd.DataFrame:
+                 spec_overrides=None, rule_overrides=None, trade_data=None, trade_colmap=None) -> pd.DataFrame:
     """strategy: 策略类 或 "module:Class" 字符串; data: 文件列表 / glob 模式 / 目录。"""
     cfg = cfg or SimConfig()
     if isinstance(data, str):
@@ -60,8 +61,19 @@ def run_backtest(strategy, data, params=None, cfg: SimConfig | None = None, colm
     files = [f for f in data if f.lower().endswith((".csv", ".parquet", ".pq", ".xlsx", ".xls")) and not os.path.basename(f).startswith("~$")]
     if not files:
         raise FileNotFoundError("没有找到行情文件")
-    jobs = [(f, strategy, params, asdict(cfg), colmap, instruments, spec_overrides, rule_overrides, out_dir)
-            for f in files]
+    trade_events = []
+    if trade_data is not None:
+        paths = ([trade_data] if isinstance(trade_data, str) and not
+                 (os.path.isdir(trade_data) or any(c in trade_data for c in "*?[")) else
+                 (sorted(glob.glob(os.path.join(trade_data, "*"))) if isinstance(trade_data, str) and os.path.isdir(trade_data)
+                  else sorted(glob.glob(trade_data)) if isinstance(trade_data, str) else list(trade_data)))
+        for p in paths:
+            if str(p).lower().endswith((".csv", ".xlsx", ".xlsm", ".xls", ".parquet", ".pq")):
+                trade_events.extend(normalize_trades(read_trade_file(p), trade_colmap,
+                                                     price_scale=cfg.stock_price_scale,
+                                                     time_shift_ms=cfg.stock_time_shift_ms))
+    jobs = [(f, strategy, params, asdict(cfg), colmap, instruments, spec_overrides, rule_overrides,
+             out_dir, trade_events) for f in files]
     n_workers = n_workers or os.cpu_count() or 1
     t0, rows = time.time(), []
     if n_workers == 1:

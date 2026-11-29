@@ -8,14 +8,19 @@ import heapq, math
 from .core import *
 from .matching import SimExchange
 from .contracts import ContractSpec, ExchangeRule
+from .tickflow import align_trade_allocs
+from .cancel_rules import CancelContext
 
 K_ARRIVE, K_STRAT_TICK, K_REPORT, K_TIMER = 1, 2, 3, 4
 
 
 class Engine:
     def __init__(self, strategy, ticks: list, spec: ContractSpec, rule: ExchangeRule,
-                 cfg: SimConfig, trading_day: str = ""):
+                 cfg: SimConfig, trading_day: str = "", trade_events: list | None = None):
         self.strategy, self.ticks, self.spec, self.rule, self.cfg = strategy, ticks, spec, rule, cfg
+        self.trade_events = sorted(trade_events or [], key=lambda t: (t.ts, t.trade_index, t.channel))
+        self.trade_allocs = (align_trade_allocs(ticks, self.trade_events, cfg, spec)
+                             if self.trade_events else [None] * max(0, len(ticks) - 1))
         self.instrument = ticks[0].instrument
         self.trading_day = trading_day
         self.ex = SimExchange(spec, rule, cfg, self._ex_emit)
@@ -28,6 +33,7 @@ class Engine:
         self._i = 0
         self.equity_curve: list = []
         self.n_cancel_sent = 0
+        self.cancel_rule = None           # 准则化撤单函数
 
     # ---------------- 策略 -> 引擎 ----------------
     def send_order(self, side, price, qty, otype=LIMIT, tif=GFD) -> int:
@@ -44,6 +50,28 @@ class Engine:
         self.n_cancel_sent += 1
         self._push(self.now + self.cfg.cancel_latency_ms, K_ARRIVE, ("cancel", oid))
         return True
+
+    def set_cancel_rule(self, rule):
+        """设置准则化撤单函数；None 关闭。规则在每个事件点后评估。"""
+        self.cancel_rule = rule
+
+    def _apply_cancel_rules(self):
+        if self.cancel_rule is None or not self.orders:
+            return
+        for oid in list(self.orders):
+            if oid in self._cancel_pending:
+                continue
+            o = self.orders[oid]
+            if not o.active:
+                continue
+            ctx = CancelContext(o, self.ex.orders.get(oid), self.now,
+                                self.last_tick, self.spec, self.pos)
+            try:
+                hit = bool(self.cancel_rule(ctx))
+            except Exception:
+                raise
+            if hit:
+                self.cancel(oid)
 
     # ---------------- 内部 ----------------
     def _push(self, t, kind, payload):
@@ -99,8 +127,13 @@ class Engine:
             te = heap[0][0] if heap else INF
             if tt == INF and te == INF: break
             if tt <= te:
-                tk = ticks[self._i]; self._i += 1
+                i = self._i
+                tk = ticks[i]; self._i += 1
                 self.now = tk.ts
+                if i < len(self.trade_allocs) and self.trade_allocs[i] is not None:
+                    self.ex.set_trade_alloc(self.trade_allocs[i])
+                else:
+                    self.ex.clear_trade_alloc()
                 self.ex.on_tick(tk)
                 if tk.ts - last_sample >= cfg.equity_sample_ms:
                     last_sample = tk.ts
@@ -109,6 +142,7 @@ class Engine:
                 if not timer_started:
                     timer_started = True
                     self._push(tk.ts + cfg.md_latency_ms, K_TIMER, None)
+                self._apply_cancel_rules()
                 continue
             t, kind, _, p = heapq.heappop(heap)
             self.now = t
@@ -122,6 +156,7 @@ class Engine:
                 self._on_report(p)
             else:
                 self._timer(t)
+            self._apply_cancel_rules()
         # 收盘: 撤掉所有挂单, 再把在途回报处理完
         self.ex.cancel_all(self.now)
         while heap:
@@ -146,7 +181,9 @@ class Engine:
             pnl_gross=gross, fees=ex.fees, pnl_net=gross - ex.fees,
             avg_from_turnover=ex.n_avg_turnover, avg_fallback_last=ex.n_avg_fallback,
             **{f"case_{k}": ex.case_count.get(k, 0)
-               for k in ("exact", "inside_spread", "between_l1_l2", "deep", "beyond_depth", "degraded", "no_book", "legacy")},
+               for k in ("exact", "inside_spread", "between_l1_l2", "deep", "beyond_depth", "degraded",
+                         "no_book", "legacy", "stock_tick", "stock_tick_capped", "stock_tick_unavailable")},
+            stock_tick_allocs=len(self.trade_allocs) - self.trade_allocs.count(None) if self.trade_allocs else 0,
             dir_flags=ex.n_dir_flag, n_alloc=ex.n_alloc,
             alloc_err_mean_ticks=(ex.alloc_err_sum / ex.n_alloc) if ex.n_alloc else 0.0, alloc_err_max_ticks=ex.alloc_err_max,
             alloc_abs_amount_err=ex.alloc_amount_err,

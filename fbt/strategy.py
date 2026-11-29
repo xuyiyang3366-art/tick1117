@@ -33,6 +33,10 @@ class Strategy:
         for oid in list(self._eng.orders):
             self._eng.cancel(oid)
 
+    def set_cancel_rule(self, rule):
+        """注册准则化撤单函数（见 fbt/cancel_rules.py）。"""
+        return self._eng.set_cancel_rule(rule)
+
     # ------------------------- 状态查询 -------------------------
     @property
     def now(self) -> int: return self._eng.now

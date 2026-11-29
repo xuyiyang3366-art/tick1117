@@ -15,6 +15,8 @@ from .core import *
 from .contracts import ContractSpec, ExchangeRule
 from .allocator import trade_avg_price, allocate, direction_contradiction, degrade_point
 from .queue_flow import arrival_queue, cancel_ahead, insert_ahead
+from .queue_model import QueueModel
+from .tickflow import scale_alloc
 
 
 class SimExchange:
@@ -37,6 +39,7 @@ class SimExchange:
         self.n_rejected = 0
         self.trades: list[Trade] = []
         self._alloc = []
+        self._trade_alloc = None       # 本区间由股票逐笔映射来的成交档位分布
         self._legacy_budget = (0, math.nan, 0.0)
         self._mode_used = "alloc"
         rd = rule.implied_depth_ratio if rule.implied_mode != "none" else 0.0
@@ -44,6 +47,7 @@ class SimExchange:
         self.imp_depth = 1 - (1 - rd) * (1 - cfg.implied_depth_ratio)     # 交易所级 与 全局 叠加
         self.imp_trade = 1 - (1 - rt) * (1 - cfg.implied_trade_ratio)
         self.rng = random.Random(cfg.queue_seed)
+        self.qm = QueueModel(cfg, self.rng)
         self.case_count: dict = {}
         self.n_avg_turnover = 0
         self.n_avg_fallback = 0
@@ -57,7 +61,11 @@ class SimExchange:
 
     # ------------------------------------------------------------------ 行情
     def _elig(self, o: Order) -> bool:
-        return o.eligible_idx <= self.tick_idx
+        if o.eligible_idx > self.tick_idx:
+            return False
+        if self.cfg.frame_delay_ms and self.book is not None:
+            return self.book.ts >= o.eligible_ts
+        return True
 
     def on_tick(self, tick: Tick):
         prev, self.book = self.book, tick
@@ -71,11 +79,12 @@ class SimExchange:
         has_rest = bool(self.rest[BUY] or self.rest[SELL])
         if not has_rest and not cfg.diag_all_ticks:
             return
-        if has_rest and cfg.queue_insert_lots > 0:                 # ξ: 每个区间固定有这么多手新单插到前面
+        fixed_ins = (self.qm.fixed_insert(tick.ts) if cfg.queue_model_enabled else cfg.queue_insert_lots)
+        if has_rest and fixed_ins > 0:                              # ξ: 每个区间固定有这么多手新单插到前面
             for side in (BUY, SELL):
                 for lst in self.rest[side].values():
                     for o in lst:
-                        if self._elig(o): o.queue_ahead += cfg.queue_insert_lots
+                        if self._elig(o): o.queue_ahead += fixed_ins
         dv = tick.volume - prev.volume
         reset = dv < 0
         if reset:
@@ -91,25 +100,34 @@ class SimExchange:
             else:
                 avg, used_turnover = trade_avg_price(prev, tick, dv, reset, self.spec, cfg)
                 self.n_avg_turnover += int(used_turnover); self.n_avg_fallback += int(not used_turnover)
-                alloc, case = allocate(prev, tick, dv_eff, avg, cfg, self.spec)
-                if cfg.direction_check != "off" and direction_contradiction(prev, tick, avg):
-                    self.n_dir_flag += 1
-                    if cfg.direction_check == "degrade":
-                        alloc, case = degrade_point(prev, tick, dv_eff, cfg)
+                use_stock = (cfg.tick_alloc_mode in ("stock", "hybrid") and self._trade_alloc is not None)
+                stock_alloc = scale_alloc(self._trade_alloc.alloc, dv_eff) if use_stock else []
+                if stock_alloc:
+                    alloc, case = stock_alloc, self._trade_alloc.case
+                else:
+                    if use_stock:
+                        self.case_count["stock_tick_unavailable"] = self.case_count.get("stock_tick_unavailable", 0) + 1
+                    alloc, case = allocate(prev, tick, dv_eff, avg, cfg, self.spec)
+                    if cfg.direction_check != "off" and direction_contradiction(prev, tick, avg):
+                        self.n_dir_flag += 1
+                        if cfg.direction_check == "degrade":
+                            alloc, case = degrade_point(prev, tick, dv_eff, cfg)
                 self._alloc = alloc
                 self.case_count[case] = self.case_count.get(case, 0) + 1
                 self._diagnostics(alloc, prev, avg, dv_eff)
                 if has_rest: self._on_trades(prev, tick)
+        self.clear_trade_alloc()
         if has_rest:
             self._update_queues(prev, tick)
-            if cfg.queue_cancel_rate > 0:                          # δ: 每个区间前方排队量固定比例被撤
+            fixed_can = (self.qm.fixed_cancel(tick.ts) if cfg.queue_model_enabled else cfg.queue_cancel_rate)
+            if fixed_can > 0:                                       # δ: 每个区间前方排队量固定比例被撤
                 for side in (BUY, SELL):
                     for lst in self.rest[side].values():
                         own = 0.0
                         for o in lst:
                             if self._elig(o):
                                 ext = max(0.0, o.queue_ahead - own)
-                                o.queue_ahead = ext * (1.0 - cfg.queue_cancel_rate) + own
+                                o.queue_ahead = ext * (1.0 - fixed_can) + own
                             own += o.remaining
             if cfg.frame_delay > 0:                                # 延后一帧的订单: 下个区间开始参与, 按当前帧盘口重新定位队列
                 for side in (BUY, SELL):
@@ -119,6 +137,13 @@ class SimExchange:
                             if o.eligible_idx == self.tick_idx + 1:
                                 o.queue_ahead = self._queue_for(o) + own
                             own += o.remaining
+
+    def set_trade_alloc(self, interval_alloc):
+        """由 Engine 在 on_tick 前注入本区间逐笔映射结果。"""
+        self._trade_alloc = interval_alloc
+
+    def clear_trade_alloc(self):
+        self._trade_alloc = None
 
     def _diagnostics(self, alloc, prev: Tick, avg: float, dv_eff: float):
         tot = sum(v for _, v in alloc)
@@ -219,9 +244,10 @@ class SimExchange:
                             self._maker_fill(o, f, px, tick.ts)
 
     def _update_queues(self, prev: Tick, tick: Tick):
-        """盘口显示量减少 => 有人撤单 => 推进队列 (扣掉成交消耗后, 剩余减少部分视为撤单)。"""
+        """盘口净变化 / 外部毛流量 => 队列推进。"""
         cfg = self.cfg
-        if cfg.cancel_model == "none" and cfg.queue_insert_ratio <= 0:
+        use_gross = cfg.queue_model_enabled and bool(self.qm.gross)
+        if cfg.cancel_model == "none" and cfg.queue_insert_ratio <= 0 and not use_gross:
             return
         for side in (BUY, SELL):
             if not self.rest[side]:
@@ -237,12 +263,25 @@ class SimExchange:
                 rem_old = old[px] - traded
                 if rem_old <= 0 and not cfg.queue_latency_ref_ms:
                     continue
+                gross_ins, gross_can = (self.qm.gross_between(side, px, prev.ts, tick.ts)
+                                        if use_gross else (0.0, 0.0))
+                if gross_ins > 0 or gross_can > 0:                     # 逐笔撤单/插单优先, 不再用净变化重复推断
+                    own_before = 0.0
+                    for o in lst:
+                        if self._elig(o):
+                            o.queue_ahead = self.qm.apply_gross(o.queue_ahead, gross_ins, gross_can, own_before)
+                        own_before += o.remaining
+                    continue
                 if new[px] > rem_old:                                   # 显示量净增加 => 有新单进来
                     if cfg.queue_insert_ratio > 0:
                         for o in lst:
                             if self._elig(o):
-                                o.queue_ahead += insert_ahead(new[px] - rem_old, cfg.queue_insert_ratio,
-                                                              self._queue_update_fraction(o, prev, tick))
+                                add = (self.qm.insert_update(new[px] - rem_old, cfg.queue_insert_ratio,
+                                                             self._queue_update_fraction(o, prev, tick))
+                                       if cfg.queue_model_enabled else
+                                       insert_ahead(new[px] - rem_old, cfg.queue_insert_ratio,
+                                                    self._queue_update_fraction(o, prev, tick)))
+                                o.queue_ahead += add
                     continue
                 if cfg.cancel_model == "none" or rem_old <= 0:
                     continue
@@ -250,8 +289,12 @@ class SimExchange:
                 for o in lst:
                     if self._elig(o):
                         ext = max(0.0, o.queue_ahead - own)
-                        ext = cancel_ahead(ext, rem_old, new[px], cfg.cancel_model, cfg.cancel_ahead_ratio,
-                                           self._queue_update_fraction(o, prev, tick))
+                        frac = self._queue_update_fraction(o, prev, tick)
+                        ext = (self.qm.cancel_update(ext, rem_old, new[px], cfg.cancel_model,
+                                                     cfg.cancel_ahead_ratio, frac)
+                               if cfg.queue_model_enabled else
+                               cancel_ahead(ext, rem_old, new[px], cfg.cancel_model,
+                                            cfg.cancel_ahead_ratio, frac))
                         o.queue_ahead = ext + own
                     own += o.remaining
 
@@ -344,12 +387,15 @@ class SimExchange:
         lst = self.rest[o.side].setdefault(o.price, [])
         ahead = self._queue_for(o)
         cfg = self.cfg
-        if cfg.queue_latency_ref_ms:
-            elapsed = o.arrive_ts - max(o.send_ts, self.book.ts)
+        elapsed = o.arrive_ts - max(o.send_ts, self.book.ts)
+        if cfg.queue_model_enabled:
+            ahead = self.qm.arrival(ahead, elapsed, o.arrive_ts)
+        elif cfg.queue_latency_ref_ms:
             ahead = arrival_queue(ahead, elapsed, cfg.queue_latency_ref_ms,
                                   cfg.queue_latency_insert_lots, cfg.queue_latency_cancel_fraction)
         o.queue_ahead = ahead + sum(x.remaining for x in lst)
-        o.eligible_idx = self.tick_idx + 1 + self.cfg.frame_delay
+        o.eligible_idx = self.tick_idx + 1 + cfg.frame_delay
+        o.eligible_ts = o.arrive_ts + cfg.frame_delay_ms if cfg.frame_delay_ms > 0 else 0
         lst.append(o)
         self.orders[o.oid] = o
 

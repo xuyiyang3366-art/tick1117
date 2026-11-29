@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import numpy as np
 import pandas as pd
-from .core import Tick
+from .core import Tick, TradeTick, BUY, SELL
 
 
 def read_file(path: str, columns=None) -> pd.DataFrame:
@@ -148,3 +148,81 @@ def build_ticks(df: pd.DataFrame, instrument: str | None = None, levels: int = 5
         b_p, b_v = clean(bp[i], bv[i]); a_p, a_v = clean(ap[i], av[i])
         ticks.append(Tick(ts[i], inst, last[i], vol[i], oi[i], b_p, b_v, a_p, a_v, up[i], lo[i], tn[i]))
     return ticks
+
+
+# ---------------------------------------------------------------------------
+# 逐笔成交读取。标准列名:
+#   ts(可选) 或 date + time; price, volume, side(可选), trade_index(可选),
+#   instrument(可选), channel(可选), sell_no(可选), buy_no(可选)
+# 股票 L2 常见原始口径: date=YYYYMMDD, time=HHMMSSmmm, price=元*price_scale。
+# ---------------------------------------------------------------------------
+def read_trade_file(path: str, columns=None) -> pd.DataFrame:
+    return read_file(path, columns=columns)
+
+
+def _side_value(v):
+    if pd.isna(v):
+        return 0
+    if isinstance(v, str):
+        s = v.strip().upper()
+        if s in ("B", "BUY", "1", "+1"):
+            return BUY
+        if s in ("S", "SELL", "-1"):
+            return SELL
+        return 0
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return 0
+    return BUY if n > 0 else (SELL if n < 0 else 0)
+
+
+def normalize_trades(df: pd.DataFrame, colmap: dict | None = None, *, price_scale: float = 1.0,
+                     time_shift_ms: int = 0, instrument: str | None = None) -> list:
+    """把逐笔表标准化为 TradeTick 列表。colmap={标准名: 你的列名}。"""
+    if colmap:
+        df = df.rename(columns={v: k for k, v in colmap.items()})
+    else:                                  # 深市 L2 逐笔常见列名自动识别
+        aliases = {"trade_price": "price", "trade_volume": "volume", "trade_bs_flag": "side",
+                   "trade_order_channel": "channel", "securityid": "instrument",
+                   "trade_sell_no": "sell_no", "trade_buy_no": "buy_no"}
+        df = df.rename(columns={a: b for a, b in aliases.items()
+                                if a in df.columns and b not in df.columns})
+    if not {"price", "volume"}.issubset(df.columns):
+        raise ValueError("逐笔数据至少需要 price 与 volume 列")
+    out = df.copy()
+    if "ts" in out.columns:
+        ts = pd.to_numeric(out["ts"], errors="coerce")
+        if ts.notna().any() and ts.dropna().abs().max() < 10**11:
+            ts = ts * 1000
+        out["_ts"] = ts
+    else:
+        if not {"date", "time"}.issubset(out.columns):
+            raise ValueError("逐笔数据需要 ts 或 date+time 列")
+        date_s = out["date"].astype(str).str.replace(r"\.0$", "", regex=True)
+        day = pd.to_datetime(date_s, format="%Y%m%d", errors="coerce")
+        if day.isna().any():
+            day = day.fillna(pd.to_datetime(date_s, errors="coerce"))
+        t = pd.to_numeric(out["time"], errors="coerce").astype("Int64")
+        ms = ((t // 10_000_000) * 3_600_000 + ((t // 100_000) % 100) * 60_000
+              + ((t // 1000) % 100) * 1000 + (t % 1000)).astype("float64")
+        out["_ts"] = day.astype("datetime64[ms]").astype("int64").astype("float64") + ms
+    out = out[out["_ts"].notna()].copy()
+    out["_ts"] = out["_ts"].astype("int64") + int(time_shift_ms)
+    px = pd.to_numeric(out["price"], errors="coerce") / float(price_scale)
+    vol = pd.to_numeric(out["volume"], errors="coerce")
+    ok = px.notna() & vol.notna() & (px > 0) & (vol > 0)
+    out = out[ok].copy()
+    side = out["side"].map(_side_value) if "side" in out.columns else [0] * len(out)
+    idx = pd.to_numeric(out["trade_index"], errors="coerce").fillna(0).astype("int64") if "trade_index" in out.columns else [0] * len(out)
+    ch = pd.to_numeric(out["channel"], errors="coerce").fillna(0).astype("int64") if "channel" in out.columns else [0] * len(out)
+    sell = pd.to_numeric(out["sell_no"], errors="coerce").fillna(0).astype("int64") if "sell_no" in out.columns else [0] * len(out)
+    buy = pd.to_numeric(out["buy_no"], errors="coerce").fillna(0).astype("int64") if "buy_no" in out.columns else [0] * len(out)
+    inst = instrument or (str(out["instrument"].iloc[0]) if "instrument" in out.columns else "")
+    frame = pd.DataFrame({"ts": out["_ts"], "idx": idx, "ch": ch,
+                          "price": px[ok], "volume": vol[ok], "side": list(side),
+                          "sell": sell, "buy": buy})
+    frame = frame.sort_values(["ts", "idx", "ch"], kind="stable").reset_index(drop=True)
+    return [TradeTick(int(r.ts), inst, float(r.price), float(r.volume), int(r.side),
+                      int(r.idx), int(r.ch), int(r.sell), int(r.buy))
+            for r in frame.itertuples(index=False)]

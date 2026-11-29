@@ -153,12 +153,31 @@ def replace_mode(cfg, m):
     return replace(cfg, degrade_mode=m)
 
 
+def beta_for_depth(cfg, avg, ask1, tick_size):
+    """按均价相对 ask1 的深度(单位 tick)从 schedule 取 β; 无 schedule 或都不匹配时返回固定 alloc_beta。
+
+    schedule 形如 ((depth_上界, beta), ...), 按上界升序, 取首个 depth<=上界 的项。
+    由 tools/calibrate_beta.py 用逐笔真值标定得到, 用于修正"固定 β=1(按显示量加权)"的系统性偏差。
+    """
+    if not cfg.alloc_beta_schedule or not ask1 or not tick_size:
+        return cfg.alloc_beta
+    depth = (avg - ask1) / tick_size
+    for upper, beta in sorted(cfg.alloc_beta_schedule, key=lambda x: x[0]):
+        if depth <= upper:
+            return float(beta)
+    return cfg.alloc_beta
+
+
 def _allocate_raw(prev, tick, dv, avg, cfg, spec):
     book = prev if cfg.book_ref == "prev" else tick
     tol = cfg.exact_level_tol_ticks * spec.tick_size
     bids = list(zip(book.bid_p, book.bid_v))
     asks = list(zip(book.ask_p, book.ask_v))
     last = tick.last
+    if cfg.alloc_beta_schedule:
+        from dataclasses import replace
+        cfg = replace(cfg, alloc_beta=beta_for_depth(
+            cfg, avg, asks[0][0] if asks else (bids[0][0] if bids else None), spec.tick_size))
 
     for p, _ in bids + asks:                                   # 1) 恰好落在某一档
         if abs(avg - p) <= tol:

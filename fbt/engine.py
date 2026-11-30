@@ -9,6 +9,7 @@ from .core import *
 from .matching import SimExchange
 from .contracts import ContractSpec, ExchangeRule
 from .tickflow import align_trade_allocs
+from .intra_book import expand_ticks_with_intra
 from .cancel_rules import CancelContext
 
 K_ARRIVE, K_STRAT_TICK, K_REPORT, K_TIMER = 1, 2, 3, 4
@@ -17,11 +18,18 @@ K_ARRIVE, K_STRAT_TICK, K_REPORT, K_TIMER = 1, 2, 3, 4
 class Engine:
     def __init__(self, strategy, ticks: list, spec: ContractSpec, rule: ExchangeRule,
                  cfg: SimConfig, trading_day: str = "", trade_events: list | None = None):
-        self.strategy, self.ticks, self.spec, self.rule, self.cfg = strategy, ticks, spec, rule, cfg
+        self.strategy, self.spec, self.rule, self.cfg = strategy, spec, rule, cfg
         self.trade_events = sorted(trade_events or [], key=lambda t: (t.ts, t.trade_index, t.channel))
-        self.trade_allocs = (align_trade_allocs(ticks, self.trade_events, cfg, spec)
-                             if self.trade_events else [None] * max(0, len(ticks) - 1))
-        self.instrument = ticks[0].instrument
+        # 50ms 子盘口重建（探索性）：在数据层展开 tick，事件循环自然按子节奏推进
+        self.intra_enabled = bool(getattr(cfg, "intra_tick_ms", 0))
+        self.raw_ticks = list(ticks)
+        if self.intra_enabled:
+            self.ticks = expand_ticks_with_intra(self.raw_ticks, self.trade_events, spec, cfg)
+        else:
+            self.ticks = list(ticks)
+        self.trade_allocs = (align_trade_allocs(self.ticks, self.trade_events, cfg, spec)
+                             if self.trade_events else [None] * max(0, len(self.ticks) - 1))
+        self.instrument = self.ticks[0].instrument
         self.trading_day = trading_day
         self.ex = SimExchange(spec, rule, cfg, self._ex_emit)
         self.heap, self._seq = [], 0

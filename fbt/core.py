@@ -153,6 +153,11 @@ class SimConfig:
     stock_volume_scale: str = "auto" # auto=缩放到期货区间成交量 / none=保留股票逐笔原始量
     stock_amount_scale: float = 1.0 # 股票成交额单位换算(价格*量*该系数=元)
     stock_max_offset_ticks: float = 0.0  # 0=不限制; >0=映射到期货价时相对基准最多偏移该 tick 数
+    # --- 50ms 子盘口重建(诉求2, 探索性) ---
+    intra_tick_ms: int = 0          # 0=关闭(默认走原快照节奏); >0=把快照区间切成该毫秒数的子盘口(如 50)
+    intra_book_mode: str = "event_rebuild"  # event_rebuild=逐笔给形状+队列动态 / uniform_split=量额均分+盘口线性插值(基线)
+    intra_max_sub: int = 40         # 单个快照区间最多切多少子盘口(防止异常大间隔爆炸)
+    intra_diag: bool = False        # 是否统计子盘口重建的诊断字段
     # --- 费用 ---
     fee_rate: float = 0.0           # 按成交金额比例
     fee_per_lot: float = 0.0        # 每手固定费用

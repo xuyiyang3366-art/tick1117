@@ -42,6 +42,17 @@ python tools/validate_stock.py --snapshots data/hq-szl2-300750-1-202611231038147
   诊断指标(分配误差、主动买卖占比、降级/方向矛盾计数)写入 summary.csv; `diag_all_ticks` 可在无挂单时也统计整个市场。
 - 相对最原始版本, `SimConfig` 新增 29 个参数, `ExchangeRule` 新增 3 个。完整清单、公式与取舍见《v3 演进说明文档》。
 
+## v4 更新：50ms 子盘口重建（诉求2，探索性）
+- `SimConfig.intra_tick_ms`: 0=关闭(默认, 走原快照节奏); >0=把每个快照区间切成该毫秒数的子盘口(如 50)。
+  引擎在数据层展开 tick, 订单到达/timer/策略行情都按子节奏推进, 不改变撮合器。
+- `SimConfig.intra_book_mode`: `event_rebuild`(逐笔给成交时间/价位形状 + QueueModel 给插撤单动态) /
+  `uniform_split`(量额均分 + 盘口线性插值, 基线对照); `intra_max_sub` 限制单区间最多子盘口数。
+- 固定函数 `fbt.intra_book.build_intra_books(prev, nxt, trades, spec, cfg, qm)` 返回 k 个子盘口:
+  **端点硬约束**——最后一个子盘口严格等于终点快照(价/量/last/volume/turnover 全一致), 中间子盘口是回测用假设盘口。
+- 有同标的逐笔时走 event_rebuild; 没有逐笔时自动回退到均分形状(source=uniform_fallback), 与基线一致。
+- A/B 对照: `python tools/compare_intra_modes.py`; 专项测试: `python tests_intra_50ms.py`。
+  FG605 样本上 300 根快照展开为 1496 根 50ms tick(5x), 撮合结果确有变化, 证明细分非纯插值空转。
+
 ## 快速开始 (合成数据)
 ```bash
 pip install pandas numpy              # Python >= 3.10

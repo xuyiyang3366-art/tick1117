@@ -1,99 +1,118 @@
-# fbt — 期货 Tick 回测框架 (第一阶段, 纯 Python, 本地运行)
+# futures-bt — 期货 Tick 级回测框架
 
-## 你的数据 (snap_*.csv / .xlsx / .parquet) 直接可用
-从仓库根目录运行以下命令，使用随项目提供的 FG605 期货样本：
-```bash
-python -m pip install pandas numpy openpyxl
-python examples/run_demo.py data/snap_FG605_2026-03-02_2026-03-02.xlsx
-```
-- 自动识别 snap 格式 (time / exchange_t / a_p1 / b_v1 / last_p / v ...), 时间转成北京时间, 以 exchange_t 为准。
-- CSV 只读需要的列(45列->28列), 8万行约 0.3 秒。
-- 自动清洗: 买卖盘全空的垃圾行、买一>=卖一、集合竞价快照(08:55-09:00, 20:55-21:00); 丢弃行数记在 summary.csv 的 rows_dropped_in_file。
-- 夜盘自动归属下一交易日(未处理法定节假日), 日盘/夜盘分别独立回测; 一个文件含多合约/多天也会自动切开。
-- 大文件建议先转 parquet: `python tools/convert_to_parquet.py 原目录 新目录` (需 `pip install pyarrow`)。
+在一档一档的快照行情上，重建**两个快照之间到底发生了什么**——成交落在哪个价位、我方订单排在队列第几位、什么时候应该撤单
+最后把这些原本靠假设，变成可配置、可标定、可回测、可复现的规则。
 
-## 股票快照与逐笔验证
+---
 
-`data/` 同时包含 300750 的盘口快照 CSV 和逐笔事件 Excel。在仓库根目录运行：
+## 一、解决的问题
 
-```bash
-python tools/validate_stock.py --snapshots data/hq-szl2-300750-1-20261123103814723.csv --trades data/hq-szl2-300750-1-20261123103814723-1.xlsx --out results/stock_validation.csv
-```
+原始框架只能回答按这个盘口快照，策略挂单会怎样，回答不了区间内部的细节。本框架逐项补齐：
 
-脚本核对逐笔与快照区间的笔数、成交量和成交额，再为核对通过的区间输出各价位成交量和分配误差。
+| 原始痛点 | 回测中的具体表现 | 本框架的能力 |
+|---|---|---|
+| 成交价位不可知 | 两个 tick 之间成交 50 手，落在买一、卖一还是更深档位完全不知道，限价单"该不该成交"无法判断 | 区间累计量/额差分 + VWAP 反推，把成交量分配到 5 类落点族；有同标的逐笔时直接用真值分布替代推断 |
+| 队列位置不可知 | 前方排了多少手、盘口减少是撤单还是被吃、新单会不会插队，全靠假设 | 时变插单/撤单速率 + 外部毛流量事件，队列位置由数据与规则驱动 |
+| 延迟口径缺失 | 策略看到行情、下单、订单到达、成交回报各要多少毫秒没有定义，容易"预见未来" | 事件堆统一调度三类延迟，严格定义同刻顺序，订单到达后从下一区间才参与撮合 |
+| 撤单靠即兴 | 策略里写死"超时就撤"，没有准则，无法评估好坏 | 超时 / 排队前方量 / 价格偏离 / 成交概率四类触发 + 组合规则，每个事件点评估 |
+| 参数无法系统比较 | 50+ 个参数只能手动一次改一个，没有批量框架与稳健性判断 | 两阶段参数矩阵 + 按日分片并行 + 稳健性聚合，可复现、支持断点续跑 |
+| 数据脏 | 集合竞价快照、锁盘、CTP 用 DBL_MAX 表示空档、夜盘跨零点归属，会算出荒谬成交价 | 数据层自动清洗、格式适配、列名映射，夜盘归属下一交易日 |
+| 规则无法固化 / 性能瓶颈 | 规则散落在代码里，交易员无法逐条确认；全量逐笔跑不动 | 独立 C++ 撮合核并列项目，规则文档逐条对齐，范围只含撮合 |
 
-## 成交均价分配与新增参数 (第二版)
-用 `成交额增量/(成交量增量*乘数)` 反推两个 tick 之间的成交均价, 再按均价落在盘口的位置(恰好一档 / 买一卖一之间 / 一二档之间 / 更深 / 超出深度)分配成交价位,
-并结合 last price 细分; 另有排队推进、订单中途到达、隐含单等参数。**全部参数含义见《参数说明文档》**, 配置入口是 `fbt/core.py` 的 `SimConfig`。
-`python tests_allocator.py`、`python tests_merge.py`、`python tests_v3.py` 为对应单元测试; `python examples/run_sweep.py` 做参数敏感性对比(定性比较)。
+---
 
-## v2.1 合并更新
-- `match_mode`: `alloc`(默认, 成交均价分配) / `legacy`(第一版旧逻辑, 原样保留) / `auto`(该 tick 有成交额用 alloc, 否则用 legacy)。
-- `queue_pos_mode`: `ratio`(用 queue_ratio) / `tail` / `head` / `mid` / `random`(每笔订单在 [queue_random_low, queue_random_high] 内随机, 用 `queue_seed` 保证可复现)。
-- 交易所级隐含单: `ExchangeRule.implied_mode / implied_depth_ratio / implied_trade_ratio`(默认全关), 同时作用于排队量、主动单可吃量、成交量。
-  用法: `run_backtest(..., rule_overrides={"CZCE": dataclasses.replace(RULES["CZCE"], implied_mode="discount", implied_depth_ratio=0.3)})`。
-  比例必须向交易员确认后再填。
+## 二、技术方法
 
-- `queue_insert_ratio`(v2.2): T1->T2 盘口某价位显示量净增加时, 假设多大比例的新单排到我方前面(默认0=严格时间优先); 与 `cancel_model`/`cancel_ahead_ratio`(撤单前移)共同描述队列变化。
-
-## v3 更新
-- 多档分配支持先验权重 `alloc_beta`(u=q^β, 指数倾斜求解, 保证有唯一解); 整数手取整 `alloc_round`; 方向一致性校验 `direction_check`;
-  越界处理新增 `extend/last/mid/sweep/depth_weighted` 与降级标记 `degraded`; `frame_delay`(保守口径, 多等一帧); 固定位移 `queue_cancel_rate`(δ)/`queue_insert_lots`(ξ);
-  诊断指标(分配误差、主动买卖占比、降级/方向矛盾计数)写入 summary.csv; `diag_all_ticks` 可在无挂单时也统计整个市场。
-- 相对最原始版本, `SimConfig` 新增 29 个参数, `ExchangeRule` 新增 3 个。完整清单、公式与取舍见《v3 演进说明文档》。
-
-## v4 更新：50ms 子盘口重建（诉求2，探索性）
-- `SimConfig.intra_tick_ms`: 0=关闭(默认, 走原快照节奏); >0=把每个快照区间切成该毫秒数的子盘口(如 50)。
-  引擎在数据层展开 tick, 订单到达/timer/策略行情都按子节奏推进, 不改变撮合器。
-- `SimConfig.intra_book_mode`: `event_rebuild`(逐笔给成交时间/价位形状 + QueueModel 给插撤单动态) /
-  `uniform_split`(量额均分 + 盘口线性插值, 基线对照); `intra_max_sub` 限制单区间最多子盘口数。
-- 固定函数 `fbt.intra_book.build_intra_books(prev, nxt, trades, spec, cfg, qm)` 返回 k 个子盘口:
-  **端点硬约束**——最后一个子盘口严格等于终点快照(价/量/last/volume/turnover 全一致), 中间子盘口是回测用假设盘口。
-- 有同标的逐笔时走 event_rebuild; 没有逐笔时自动回退到均分形状(source=uniform_fallback), 与基线一致。
-- A/B 对照: `python tools/compare_intra_modes.py`; 专项测试: `python tests_intra_50ms.py`。
-  FG605 样本上 300 根快照展开为 1496 根 50ms tick(5x), 撮合结果确有变化, 证明细分非纯插值空转。
-
-## 快速开始 (合成数据)
-```bash
-pip install pandas numpy              # Python >= 3.10
-python tests_matching.py              # 撮合规则单元测试
-cd examples
-python gen_data.py /tmp/syn 4         # 生成合成数据(仅验证流程)
-python run_demo.py /tmp/syn               # 并行回测, 结果在 out/summary.csv 与 out/trades/
-```
-
-## 目录
-| 文件 | 作用 |
+| 技术手段 | 解决的问题 |
 |---|---|
-| fbt/strategy.py | **交易员模板**: 继承 `Strategy`, 重写 on_tick / on_timer / on_order / on_trade, 用 buy/sell/cancel_order |
-| fbt/allocator.py | **成交均价 -> 成交价位分配**(本版新增) |
-| fbt/sweep.py | 参数扫描对比(单组敏感性, 定性) |
-| fbt/matrix.py | 两阶段参数矩阵 + 按日分片并行 + 稳健性聚合(本版新增) |
-| fbt/matching.py | Tick 撮合模拟: 盘口插值、排队、延迟后成交、FOK/FAK/市价单 |
-| fbt/engine.py | 事件驱动引擎 (单合约单日), 延迟用事件堆实现 |
-| fbt/runner.py | 并行调度: 一个行情文件(一个交易日)=一个任务, ProcessPoolExecutor |
-| fbt/contracts.py | 合约乘数/最小变动价位 + 各交易所下单规则 (**需核对**) |
-| fbt/data.py | 读 csv/xlsx/parquet + snap 格式适配 + 数据清洗, 列名映射(colmap), 清洗空档(DBL_MAX) |
-| examples/simple_mm.py | 示例做市策略 |
+| **区间 ΔV / ΔA 归集**：本 tick 累计量减上 tick 累计量，成交额同理 | 把快照序列变成可计算的"区间成交"输入；累计量回退按重置处理 |
+| **VWAP 反推**：`均价 = 成交额增量 / (成交量增量 × 合约乘数)` | 无逐笔也能得到区间成交均价；偏离最新价超过 50 跳时自动回退 |
+| **5 类落点族收敛**：`exact / inside_spread / between_l1_l2 / deep / beyond_depth`，加两个兜底 | 把"均价可能落在任意价格"的无穷分支收敛为可控假设，越界有明确降级口径 |
+| **指数倾斜分配**：`w_i ∝ q_i^β · exp(λ·p_i)`，二分求 λ 使加权均价等于目标均价 | 多档分配有唯一解，且是在满足均价的所有分布中与先验 KL 距离最小者——不再靠主观拍板 |
+| **β 逐笔标定**：用全量逐笔真值网格搜索各落点分桶的最优 β | 修正固定 β=1（按盘口显示量加权）的系统偏差，得到分深度 β 表 |
+| **股票逐笔 → 期货价格网格映射**：相对 VWAP 的 tick 偏移平移到期货盘口 | 有真值逐笔时用真实成交分布，缺失时自动回退均价推断 |
+| **QueueModel**：step / linear 插值的时变插撤单速率 + 外部毛流量事件优先 | 队列从固定比例升级为数据驱动，且真实插撤事件不与盘口净变化重复推算 |
+| **事件堆 + 三类延迟**：行情 / 下单 / 回报延迟，同刻顺序 tick < 到达 < 行情 < 回报 < 定时器 | 消除"预见未来"，明确毫秒级时序 |
+| **准则化撤单**：四类触发条件 + 组合规则，每个事件点评估 | 撤单从策略即兴变成可配置、可复现、可评估的规则 |
+| **两阶段参数矩阵**：粗扫 OAT（一次只动一个参数）+ 细扫 top-k 参数邻域组合 + 组合数硬上限 | 避免 3^14 组合爆炸。实测 14 个参数：粗扫 44 + 细扫 18 = 62 个组合 |
+| **按日分片 + 单一进程池 + initializer 注入逐笔** | 每个进程只读小分片；逐笔事件只反序列化一次，而不是每个任务一次 |
+| **稳健性聚合**：均值 / 波动 / 最差日 / 胜日率 / 类 Sharpe，config hash 写入 meta.json | 防止挑到"单日暴利、其余皆亏"的参数；结果可复现、支持断点续跑 |
+| **C++ 并列撮合核**：allocator / queue / engine / cancel rules | 规则定稿后可与 Python 在同一份快照上逐笔对账，并做性能对照；范围收窄，不在规则未定时写死细节 |
 
-## 接入真实数据
-一个文件 = 一个交易日(可含多个合约), 列名不同就传 `colmap={"ts": "你的时间列", "last_price": "...", ...}`,
-标准列名见 fbt/data.py 文件头注释。`SimConfig` 里调延迟、队首/队尾(queue_ratio)、撤单模型、手续费。
+---
 
-## 需要和交易员确认的点
-1. contracts.py 里的乘数/最小变动价位/各所是否支持市价单、单笔上限, 都按我的理解填的默认值, 请对照撮合规则表改。
-2. 成交只用 `volume` 差分 + `last_price` 推断, 同一 tick 内价格来回穿越会被忽略。
-3. 各交易日独立回测, 日初仓位 0、日末撤单并按最后中间价估值。
-4. 未实现: 自成交限制、开平/平今区分、保证金、集合竞价。
+## 三、最后结果
 
-## v5 更新：参数矩阵与并行批量框架
-- `fbt/matrix.py`: 两阶段参数矩阵。粗扫用单参数敏感性(OAT), 细扫只在影响最大的 top-k 参数邻域做小规模组合, 设 `max_combos` 硬上限, **不铺满笛卡尔积**(14 个参数实测: 粗扫 44 + 细扫 18 = 62 组合)。
-- `prepare_shards()`: 按 (交易日, 合约) 把大行情切成小分片; 每个分片 × 每个参数组合 = 一个任务, 一个进程池统一调度。
-- 结果含稳健性指标(均值/波动/最差日/胜日率/类 Sharpe), 防止挑到单日暴利的参数; `meta.json` 记 config hash, 支持断点续跑。
-- 用法: `python tools/run_matrix.py --data 原始行情 --shards 分片目录 --preset examples/matrix_preset.json --out results/matrix --workers 8`
-- 测试: `python tests_matrix.py`(含单进程/多进程/断点续跑/CLI 验证)。
+### 3.1 验证规模
+- 全量逐笔 `hq-szl2-300750-3-...csv`：**734 MB**，切出 **18,751 个有效区间**。
+- 事件过滤：C 类约 79,899 笔排除；B/S 约 198,668 笔与快照笔数对齐。
 
-## C++ 撮合核（并列项目）
-C++ 版本已作为**独立并列项目**放在同级目录 `futures-bt-cpp/`, 可单独推一个 GitHub 仓库。
-按最后会议口径, C++ 侧**只做撮合核**(allocator / queue / matching / cancel rules), 不移植策略、数据层、事件堆、参数矩阵和 50ms。
-编译与对译关系见 `futures-bt-cpp/README.md`。Python 侧保留完整回测能力, 两边用 `docs/撮合规则与回测规则说明.md` 对齐规则。
+### 3.2 实证结论（数据驱动的判断）
+1. **落点越深，成交越分散**——均价落在二档以外时，成交量分布在多个档位，不再集中于单一档。
+2. **深落点平均 22.9% 的成交量越出可见五档**——五档盘口不足以覆盖区间内全部成交，越界处理不可忽略。
+3. **β=1（按盘口显示量加权）存在系统偏差**，已被逐笔真值证伪；分深度的 β 表优于固定 β。
+4. **靠均价猜主动买卖方向不可行**——同一均价可由多种价位分布产生，方向信息在聚合层面已丢失，因此方向只用于一致性校验与降级打标，不作为真值。
+5. 50ms 子盘口展开可将 300 根快照变为 1496 根子 tick（5 倍），撮合结果确有变化；但该方向按最终评审结论**停止推进**，代码保留、默认关闭。
+
+### 3.3 交付验证
+- 撮合、队列、撤单、分配器、穷举守恒、参数矩阵等专项测试全部通过。
+- 参数矩阵：单进程、2 进程并行、CLI 端到端、断点续跑均验证通过。
+- C++ 撮合核：7 项单元测试通过；示例输出主动 5 手 @3300 + 被动 10 手 @3299 = 15 手，与预期一致。
+
+---
+
+## 四、快速开始
+
+```bash
+pip install pandas numpy openpyxl
+
+# 用随项目提供的期货样本跑一次回测
+python examples/run_demo.py data/snap_FG605_2026-03-02_2026-03-02.xlsx
+
+# 股票快照 + 逐笔交叉验证
+python tools/validate_stock.py \
+  --snapshots data/hq-szl2-300750-1-20261123103814723.csv \
+  --trades data/hq-szl2-300750-1-20261123103814723-1.xlsx \
+  --out results/stock_validation.csv
+
+# 参数矩阵批量回测
+python tools/run_matrix.py --data 原始行情 --shards 分片目录 \
+  --preset examples/matrix_preset.json --out results/matrix --workers 8
+
+# 大文件先转 parquet（需 pyarrow）
+python tools/convert_to_parquet.py 原目录 新目录
+```
+
+数据格式自动识别（time / exchange_t / a_p1 / b_v1 / last_p / v ...），以 exchange_t 为准；一个文件含多合约或多天会自动切开；日盘与夜盘分别独立回测。自定义列名通过 `colmap` 映射，标准列名见 `fbt/data.py` 文件头。
+
+策略接入：继承 `fbt.strategy.Strategy`，实现 `on_tick / on_timer / on_order / on_trade`，用 `buy / sell / cancel_order` 下单；示例见 `examples/simple_mm.py`。全部配置项见 `fbt/core.py::SimConfig`，规则口径见 `docs/撮合规则与回测规则说明.md`。
+
+---
+
+## 五、目录结构
+
+| 路径 | 作用 |
+|---|---|
+| `fbt/data.py` | 读 csv / xlsx / parquet，快照格式适配、数据清洗、列名映射 |
+| `fbt/tickflow.py` | 逐笔 → 区间归集、股票逐笔映射到期货价格网格 |
+| `fbt/allocator.py` | 成交均价 → 成交价位分配（5 落点族、指数倾斜、越界降级） |
+| `fbt/queue_model.py` | 时变插单/撤单速率、毛流量事件、队列位移 |
+| `fbt/cancel_rules.py` | 准则化撤单（四类触发 + 组合规则） |
+| `fbt/matching.py` | Tick 撮合：盘口插值、排队、延迟后成交、FOK/FAK/市价单 |
+| `fbt/engine.py` | 事件驱动引擎，三类延迟用事件堆实现 |
+| `fbt/runner.py` | 按交易日并行调度（ProcessPoolExecutor） |
+| `fbt/matrix.py` | 两阶段参数矩阵 + 按日分片 + 稳健性聚合 |
+| `fbt/strategy.py` | 策略基类与交易员接口 |
+| `tools/` | β 标定、分布分析、参数矩阵 CLI、格式转换、数据验证 |
+| `docs/撮合规则与回测规则说明.md` | 48 条撮合与回测规则，交易员定稿依据 |
+| `docs/项目复盘_痛点方法与结果.md` | 问题、方法、结果与弯路复盘 |
+
+同级的 `futures-bt-cpp/` 是独立并列项目，只实现撮合核，可单独作为一个仓库使用；两边以规则文档对齐口径。
+
+---
+
+## 六、使用边界
+
+- `fbt/contracts.py` 中的合约乘数、最小变动价位、交易所下单规则为默认值，实盘前需按交易所规则核对。
+- 各交易日独立回测：日初仓位为 0，日末撤单并按最后中间价估值。
+- 未实现：自成交限制、开平/平今区分、保证金、集合竞价撮合。

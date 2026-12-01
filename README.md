@@ -67,7 +67,8 @@ python run_demo.py /tmp/syn               # 并行回测, 结果在 out/summary.
 |---|---|
 | fbt/strategy.py | **交易员模板**: 继承 `Strategy`, 重写 on_tick / on_timer / on_order / on_trade, 用 buy/sell/cancel_order |
 | fbt/allocator.py | **成交均价 -> 成交价位分配**(本版新增) |
-| fbt/sweep.py | 参数扫描对比(本版新增) |
+| fbt/sweep.py | 参数扫描对比(单组敏感性, 定性) |
+| fbt/matrix.py | 两阶段参数矩阵 + 按日分片并行 + 稳健性聚合(本版新增) |
 | fbt/matching.py | Tick 撮合模拟: 盘口插值、排队、延迟后成交、FOK/FAK/市价单 |
 | fbt/engine.py | 事件驱动引擎 (单合约单日), 延迟用事件堆实现 |
 | fbt/runner.py | 并行调度: 一个行情文件(一个交易日)=一个任务, ProcessPoolExecutor |
@@ -85,6 +86,14 @@ python run_demo.py /tmp/syn               # 并行回测, 结果在 out/summary.
 3. 各交易日独立回测, 日初仓位 0、日末撤单并按最后中间价估值。
 4. 未实现: 自成交限制、开平/平今区分、保证金、集合竞价。
 
-## 迁移 C++ 的建议
-Strategy 对外只有 5 个回调 + send_order/cancel_order + pos/now/last_tick, 到 C++ 时在引擎侧实现同样的接口,
-用 pybind11 把 C++ 引擎暴露给 Python 策略(Python 策略类不变), 撮合逻辑 matching.py 逐函数对译即可。
+## v5 更新：参数矩阵与并行批量框架
+- `fbt/matrix.py`: 两阶段参数矩阵。粗扫用单参数敏感性(OAT), 细扫只在影响最大的 top-k 参数邻域做小规模组合, 设 `max_combos` 硬上限, **不铺满笛卡尔积**(14 个参数实测: 粗扫 44 + 细扫 18 = 62 组合)。
+- `prepare_shards()`: 按 (交易日, 合约) 把大行情切成小分片; 每个分片 × 每个参数组合 = 一个任务, 一个进程池统一调度。
+- 结果含稳健性指标(均值/波动/最差日/胜日率/类 Sharpe), 防止挑到单日暴利的参数; `meta.json` 记 config hash, 支持断点续跑。
+- 用法: `python tools/run_matrix.py --data 原始行情 --shards 分片目录 --preset examples/matrix_preset.json --out results/matrix --workers 8`
+- 测试: `python tests_matrix.py`(含单进程/多进程/断点续跑/CLI 验证)。
+
+## C++ 撮合核（并列项目）
+C++ 版本已作为**独立并列项目**放在同级目录 `futures-bt-cpp/`, 可单独推一个 GitHub 仓库。
+按最后会议口径, C++ 侧**只做撮合核**(allocator / queue / matching / cancel rules), 不移植策略、数据层、事件堆、参数矩阵和 50ms。
+编译与对译关系见 `futures-bt-cpp/README.md`。Python 侧保留完整回测能力, 两边用 `docs/撮合规则与回测规则说明.md` 对齐规则。

@@ -1,0 +1,30 @@
+{
+  "name": "撮合假设敏感性矩阵",
+  "strategy": "examples.simple_mm:SimpleMM",
+  "strategy_params": {"size": 1, "max_pos": 5},
+  "base_cfg": {
+    "match_mode": "alloc",
+    "timer_ms": 10
+  },
+  "objective": "pnl_per_lot",
+  "direction": "max",
+  "fine_top_k": 3,
+  "max_combos": 120,
+  "min_days": 2,
+  "params": [
+    {"name": "queue_ratio", "values": [0.0, 0.5, 1.0], "group": "queue", "label": "初始排队位置比例"},
+    {"name": "queue_pos_mode", "values": ["ratio", "head", "tail", "random"], "group": "queue", "label": "排队位置模式"},
+    {"name": "cancel_model", "values": ["none", "min", "prob"], "group": "queue", "label": "撤单前移模型"},
+    {"name": "queue_insert_ratio", "values": [0.0, 0.5, 1.0], "group": "queue", "label": "新单插前比例"},
+    {"name": "queue_cancel_rate", "values": [0.0, 0.1, 0.3], "group": "queue", "label": "固定撤单率δ"},
+    {"name": "inside_spread_mode", "values": ["last_anchored", "linear_bid_ask", "at_last", "nearest"], "group": "alloc", "label": "价差内分配"},
+    {"name": "deep_levels_mode", "values": ["tilt_depth", "linear_two", "tilt_uniform"], "group": "alloc", "label": "深档分配"},
+    {"name": "alloc_beta", "values": [0.0, 0.5, 1.0, 2.0], "group": "alloc", "label": "深度先验β"},
+    {"name": "beyond_depth_mode", "values": ["avg", "deepest", "extend", "sweep"], "group": "alloc", "label": "越界处理"},
+    {"name": "book_ref", "values": ["prev", "new"], "group": "alloc", "label": "分档盘口基准"},
+    {"name": "through_fill_ratio", "values": [0.0, 0.5, 1.0], "group": "execution", "label": "穿价成交比例"},
+    {"name": "partial_interval_mode", "values": ["full", "pro_rata"], "group": "execution", "label": "中途到达口径"},
+    {"name": "submit_latency_ms", "values": [1, 5, 20], "group": "latency", "label": "下单延迟"},
+    {"name": "frame_delay", "values": [0, 1], "group": "latency", "label": "滞后帧数"}
+  ]
+}
